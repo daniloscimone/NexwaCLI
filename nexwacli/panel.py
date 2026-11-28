@@ -6,9 +6,14 @@ import os
 import shutil
 import sys
 import textwrap
+import threading
+import unicodedata
 import time
 import uuid
 import webbrowser
+
+from contextlib import contextmanager
+from itertools import cycle
 
 from . import __version__
 from .api import ACCOUNT_URL, APIError, NexwaError, validate_key
@@ -44,7 +49,9 @@ def enable_windows_ansi():
 class Terminal:
     def __init__(self, color="auto"):
         capable = sys.stdout.isatty() and os.environ.get("TERM") != "dumb"
-        self.color = capable and "NO_COLOR" not in os.environ and color != "off" and enable_windows_ansi()
+        ansi = capable and enable_windows_ansi()
+        self.motion = ansi and not os.environ.get("NEXWA_REDUCED_MOTION")
+        self.color = ansi and "NO_COLOR" not in os.environ and color != "off"
         try:
             "─".encode(sys.stdout.encoding or "utf-8")
             self.rule_char = "─"
@@ -82,6 +89,69 @@ class Terminal:
 
     def choice(self, key, label, primary=False):
         print("  " + self.ink(f"[{key}]", "accent", primary) + " " + safe(label))
+
+
+    @contextmanager
+    def waiting(self, label):
+        if not self.motion:
+            self.line(label)
+            yield
+            return
+
+        finished = threading.Event()
+        displayed = False
+
+        def draw():
+            nonlocal displayed
+            for frame in cycle("|/-\\"):
+                if finished.wait(.12):
+                    return
+                caption = self.fit(label, self.width - 2)
+                displayed = True
+                sys.stdout.write("\r  " + self.ink(frame) + " " + caption)
+                sys.stdout.flush()
+
+        spinner = threading.Thread(target=draw, daemon=True)
+        spinner.start()
+        try:
+            yield
+        finally:
+            finished.set()
+            spinner.join()
+            if displayed:
+                sys.stdout.write("\r\033[2K")
+                sys.stdout.flush()
+
+    @staticmethod
+    def fit(value, width, right=False):
+        value = safe(value)
+        cells = 0
+        for index, char in enumerate(value):
+            cells += 0 if unicodedata.combining(char) else 2 if unicodedata.east_asian_width(char) in "FW" else 1
+            if cells > width:
+                return Terminal.fit(value[:index], width, right)
+        filler = " " * max(0, width - cells)
+        return filler + value if right else value + filler
+
+    def catalog(self, services, labels):
+        if self.width < 56:
+            for service in services:
+                self.line(f"#{service['service']}  {service.get('name', '')}", "accent")
+                self.line(f"{service.get('platform', '')}  /  {service.get('rate', '—')} {service.get('currency', 'EUR')} / 1,000  /  {service.get('min')}–{service.get('max')}")
+                print()
+            return
+        id_width = max(7, *(len(str(service["service"])) + 1 for service in services))
+        rate_width = min(20, max(14, *(len(str(service.get("rate", ""))) + 5 for service in services)))
+        name_width = self.width - id_width - rate_width - 16
+        widths = (id_width, name_width, 10, rate_width)
+        def row(values):
+            return "  ".join(self.fit(value, width, index == 3) for index, (value, width) in enumerate(zip(values, widths)))
+        print("  " + self.ink(row(labels[:4]), "accent"))
+        self.line(self.rule_char * self.width, "accent")
+        for service in services:
+            rate = f"{service.get('rate', '—')} {service.get('currency', 'EUR')}"
+            print("  " + row((f"#{service['service']}", service.get("name", ""), service.get("platform", ""), rate)))
+            self.line(f"{self.fit('', id_width)}  {labels[4]} {service.get('min')}–{service.get('max')}")
 
 
 class Panel:
@@ -141,9 +211,9 @@ class Panel:
             self.ui.line(self.t("welcome"))
         else:
             if time.monotonic() - self.balance_at > 60:
-                self.ui.line(self.t("loading"))
                 try:
-                    self.balance = client.call("balance")
+                    with self.ui.waiting(self.t("loading")):
+                        self.balance = client.call("balance")
                     self.balance_error = None
                 except NexwaError as exc:
                     self.balance, self.balance_error = None, exc
@@ -166,8 +236,8 @@ class Panel:
         self.ui.line(self.t("key_help"))
         self.ui.line(self.t("key_storage"), "warning")
         key = validate_key(getpass.getpass("\n  " + self.t("api_key") + ": "))
-        self.ui.line(self.t("loading"))
-        self.app.client_factory(key, timeout=30).call("balance")
+        with self.ui.waiting(self.t("loading")):
+            self.app.client_factory(key, timeout=30).call("balance")
         self.app.store.save_key(key)
         self.balance_at = 0
         self.ui.line(self.t("account_saved"), "success")
@@ -226,7 +296,8 @@ class Panel:
         search = self.ask("search").casefold()
         page, refresh = 0, False
         while True:
-            services = self.app.store.catalog(client, refresh=refresh)
+            with self.ui.waiting(self.t("loading")):
+                services = self.app.store.catalog(client, refresh=refresh)
             refresh = False
             matches = [s for s in services if search in " ".join(str(s.get(k, "")) for k in ("name", "platform", "category", "description")).casefold()]
             pages = max(1, math.ceil(len(matches) / 6))
@@ -234,10 +305,9 @@ class Panel:
             self.ui.heading(self.t("services"))
             if not matches:
                 self.ui.line(self.t("no_services"))
-            for service in matches[page * 6:page * 6 + 6]:
-                self.ui.line(f"#{service['service']}  {service.get('name', '')}", "accent")
-                self.ui.line(f"{service.get('platform', '')}  /  {service.get('rate', '—')} {service.get('currency', 'EUR')} / 1,000  /  {service.get('min')}–{service.get('max')}")
-                print()
+            visible = matches[page * 6:page * 6 + 6]
+            if visible:
+                self.ui.catalog(visible, ("ID", self.t("service"), self.t("platform"), self.t("rate"), self.t("limits")))
             self.ui.line(self.t("page", page=page + 1, pages=pages, total=len(matches)))
             self.ui.line(self.t("catalog_nav"))
             choice = self.ask("choose")
@@ -332,7 +402,8 @@ class Panel:
         ids = list(dict.fromkeys(str(self.number(part.strip())) for item in raw.split() for part in item.split(",")))
         if len(ids) > 100:
             raise NexwaError(self.t("status_limit"))
-        result = self.client().call("status", **{"order" if len(ids) == 1 else "orders": ",".join(ids)})
+        with self.ui.waiting(self.t("loading")):
+            result = self.client().call("status", **{"order" if len(ids) == 1 else "orders": ",".join(ids)})
         self.ui.heading(self.t("delivery"))
         if "status" in result:
             result = {raw: result}
@@ -368,7 +439,8 @@ class Panel:
         client = self.client()
         order = self.number(self.ask("order_id"))
         if self.confirm("refill_confirm"):
-            result = client.call("refill", order=order)
+            with self.ui.waiting(self.t("loading")):
+                result = client.call("refill", order=order)
             self.ui.line(f"{self.t('refill_sent')}: {result['refill']}", "success")
         self.pause()
 
@@ -411,7 +483,8 @@ class Panel:
     def wallet(self, website=False):
         self.ui.heading(self.t("wallet"))
         if not website:
-            balance = self.client().call("balance")
+            with self.ui.waiting(self.t("loading")):
+                balance = self.client().call("balance")
             self.ui.line(f"{self.t('balance')}: {balance['balance']} {balance.get('currency', 'EUR')}", "success")
             self.balance, self.balance_at = balance, time.monotonic()
         self.ui.line(self.t("website_help"))

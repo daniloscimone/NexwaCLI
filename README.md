@@ -144,7 +144,7 @@ nexwa settings --language it
 nexwa settings --color off
 ```
 
-Colors can be automatic, enabled, or disabled. `NO_COLOR`, `TERM=dumb`, redirected output, and unsupported Windows consoles disable ANSI colors. The panel uses ordinary numbered choices and line input; it does not require a mouse or special keyboard bindings.
+Set `NEXWA_REDUCED_MOTION=1` to show a static message while a request is running. Colors can be automatic, enabled, or disabled. `NO_COLOR`, `TERM=dumb`, redirected output, and unsupported Windows consoles disable ANSI colors. The panel uses ordinary numbered choices and line input; it does not require a mouse or special keyboard bindings.
 
 ## Commands
 
